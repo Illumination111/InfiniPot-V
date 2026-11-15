@@ -1,3 +1,5 @@
+> **BioCache fork:** [Qwen2.5-VL-7B streaming adapter](biocache_adapt/QWEN25_STREAMING.md), with CPU integration tests and memory accounting.
+
 # InfiniPot-V: Memory-Constrained KV Cache Compression for Streaming Video Understanding [NeurIPS 25]
 
 <p align="center">

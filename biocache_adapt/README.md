@@ -1,3 +1,5 @@
+> **Qwen2.5-VL adaptation (2026-11-15):** [native streaming entry, protocol, tests and porting changes](QWEN25_STREAMING.md). Earlier adapter interfaces are documented below.
+
 # InfiniPot-V BioCache streaming adapter
 
 该包在不复制模型实现的前提下，复用官方 `qwen_inference_ovu.py` 的视觉 block

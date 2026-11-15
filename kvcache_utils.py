@@ -104,9 +104,12 @@ def process_kv_cache(
             attn_budget = round((1 - tar_ratio) * compress_frame_num * token_per_frame)
             
             # tar part
-            if tar_ratio > 0:
+            if tar_ratio > 0 and (compress_frame_num * token_per_frame - attn_budget) >= token_per_frame:
                 tar_budget = compress_frame_num * token_per_frame - attn_budget
-                query_frame = int(current_frame_num * query_ratio)
+                # A small Qwen budget may not fit even one recent temporal pair.
+                # Clamp the TAR split instead of issuing a negative topk.
+                query_frame = min(max(1, int(current_frame_num * query_ratio)),
+                                  tar_budget // token_per_frame, current_frame_num - 1)
                 query_length = int(query_frame * token_per_frame)
                 total_length = key_states_to_compress.shape[2]
                 
