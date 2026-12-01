@@ -164,6 +164,45 @@ class NativeQwenTests(unittest.TestCase):
         self.assertEqual(int(positions[1].max()), a.video_origin + 3)
         self.assertEqual(grid.tolist(), [[1, 8, 8]])
 
+    def test_distinct_visual_trigger_and_target(self):
+        a=self.adapter
+        a.config.max_visual_tokens=64
+        a.config.target_visual_tokens=48
+        for i in range(8):
+            a.push_frames([(float(i),Image.new('RGB',(112,112),(i*20,50,100)))])
+        self.assertEqual(a.policy.compression_events,1)
+        self.assertEqual(a.policy.last_compression,{'before_visual_tokens':64,'after_visual_tokens':48})
+        a.push_frames([(8.,Image.new('RGB',(112,112))),(9.,Image.new('RGB',(112,112)))])
+        self.assertEqual(a.policy.compression_events,2)
+        self.assertEqual(a.policy.cache.get_seq_length()-a.system_cache.get_seq_length(),48)
+
+    def test_chunked_tar_matches_original(self):
+        from kvcache_utils import tar_scores_chunked
+        for dtype in (torch.float32,torch.bfloat16):
+            q=torch.randn(1,4,3,7,8).to(dtype)
+            k=torch.randn(1,4,19,7,8).to(dtype)
+            expected=-(q.unsqueeze(3)*k.unsqueeze(2)).sum(-1).mean(2).flatten(2)
+            torch.testing.assert_close(tar_scores_chunked(q,k),expected,rtol=0,atol=0)
+
+    def test_accounting_does_not_retain_tensor_references(self):
+        import gc, weakref
+        gc.collect()
+        enabled=gc.isenabled();gc.disable()
+        try:
+            tensor=torch.zeros(100)
+            ref=weakref.ref(tensor)
+            storage_report({'tensor':tensor})
+            del tensor
+            self.assertIsNone(ref(), 'accounting retained a tensor until cyclic GC')
+        finally:
+            if enabled:gc.enable()
+
+    def test_multiple_cache_objects_counted(self):
+        from .qwen_stream import cache_from
+        a=cache_from([(torch.zeros(1, 1, 2, 2), torch.zeros(1, 1, 2, 2))])
+        b=cache_from([(torch.zeros(1, 1, 3, 2), torch.zeros(1, 1, 3, 2))])
+        self.assertEqual(storage_report({'system':a,'history':b})['cpu'],80)
+
     def test_strict_parser_and_storage_aliases(self):
         self.assertTrue(parse_answer('A,C', ['a', 'b', 'c'], True)['valid'])
         self.assertFalse(parse_answer('A,C', ['a', 'b', 'c'])['valid'])

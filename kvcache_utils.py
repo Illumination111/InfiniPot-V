@@ -1,6 +1,14 @@
 import torch
 from typing import Tuple
 
+def tar_scores_chunked(query, keys, key_chunk_size=8):
+    """Same pixel-wise dot/sum/mean as upstream, bounded key-frame batches."""
+    chunks = []
+    for start in range(0, keys.shape[2], key_chunk_size):
+        part = keys[:, :, start:start + key_chunk_size]
+        chunks.append(-(query.unsqueeze(3) * part.unsqueeze(2)).sum(-1).mean(2))
+    return torch.cat(chunks, dim=2).flatten(2)
+
 def process_kv_cache(
     past_key_values,
     model,
@@ -58,14 +66,14 @@ def process_kv_cache(
         return past_key_values, None
     
     # Get key and value states for processing
-    num_layers = len(model.model.language_model.layers)
+    num_layers = len(past_key_values.layers)
     
     # Process each layer
     for layer_idx in range(num_layers):
 
         # Layer-Adaptive Pooling
         if adaptive_pooling:
-            num_layers = len(model.model.language_model.layers)
+            num_layers = len(past_key_values.layers)
             idx = layer_idx // max(1, (num_layers // len(pooling_func_list)))
             #idx = layer_idx // (model.config.num_hidden_layers // len(pooling_func_list))
             avg_pooling_nd = pooling_func_list[idx]
@@ -130,10 +138,8 @@ def process_kv_cache(
                     -1, token_per_frame, key_emb_norm.shape[-1]
                 )
                 
-                key_score = -(
-                    query_emb_norm_reshaped.unsqueeze(3) *   # [b, h, q, 1, t, d]
-                    key_emb_norm_reshaped.unsqueeze(2)       # [b, h, 1, k, t, d]
-                ).sum(dim=-1).mean(dim=2).reshape(query_emb_norm.shape[0], query_emb_norm.shape[1], -1)
+                key_score = tar_scores_chunked(query_emb_norm_reshaped,
+                                               key_emb_norm_reshaped)
                 
                 recent_indices = torch.arange(
                     total_length - query_length, total_length

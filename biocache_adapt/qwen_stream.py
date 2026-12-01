@@ -23,7 +23,6 @@ os.environ['TOKENIZERS_PARALLELISM'] = 'false'
 import torch
 from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration
 from transformers.cache_utils import DynamicCache
-from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import apply_multimodal_rotary_pos_emb
 
 
 @dataclass
@@ -36,6 +35,8 @@ class StreamConfig:
     total_budget_bytes: int | None = None
     # Algorithm-specific knobs are explicit; these are not equal-byte budgets.
     cache_tokens: int = 6000
+    max_visual_tokens: int | None = None
+    target_visual_tokens: int | None = None
     recent_tokens: int = 392
     retain_tokens: int = 50
     retrieval_tokens: int = 12544
@@ -54,6 +55,10 @@ class StreamConfig:
                      'retain_tokens', 'retrieval_tokens', 'group_size', 'long_pairs'):
             if getattr(self, name) <= 0:
                 raise ValueError(f'{name} must be positive')
+        if (self.max_visual_tokens is None) != (self.target_visual_tokens is None):
+            raise ValueError('provide both visual-token thresholds')
+        if self.max_visual_tokens is not None and not 0 < self.target_visual_tokens < self.max_visual_tokens:
+            raise ValueError('require 0 < target_visual_tokens < max_visual_tokens')
         if self.quant_bits not in (2, 4):
             raise ValueError('quant_bits must be 2 or 4')
         if not 0 < self.retrieval_ratio <= 1 or not 0 <= self.scatter_ratio <= 1:
@@ -99,15 +104,17 @@ def pairs(cache):
     return [(layer.keys, layer.values) for layer in cache.layers] if cache is not None else []
 
 
-def cache_from(items):
+def cache_from(items, state_from=None):
     cache = DynamicCache()
     for i, (k, v) in enumerate(items):
         cache.update(k, v, i)
+    if hasattr(state_from, "linear_state"):
+        cache.linear_state = state_from.linear_state
     return cache
 
 
 def clone_cache(cache):
-    return cache_from([(k.clone(), v.clone()) for k, v in pairs(cache)])
+    return cache_from([(k.clone(), v.clone()) for k, v in pairs(cache)], state_from=cache)
 
 
 def retrieval_cache(base, selector):
@@ -125,18 +132,20 @@ def concat_cache(caches):
         return DynamicCache()
     return cache_from([(torch.cat([pairs(c)[i][0] for c in caches], 2),
                         torch.cat([pairs(c)[i][1] for c in caches], 2))
-                       for i in range(len(caches[0].layers))])
+                       for i in range(len(caches[0].layers))], state_from=caches[-1])
 
 
 def slice_cache(cache, start, stop=None):
     # Clone slices: a view must not retain an unreported full history allocation.
-    return cache_from([(k[:, :, start:stop].clone(), v[:, :, start:stop].clone()) for k, v in pairs(cache)])
+    return cache_from([(k[:, :, start:stop].clone(), v[:, :, start:stop].clone()) for k, v in pairs(cache)], state_from=cache)
 
 
 def storage_report(tree):
     """Deduplicate physical tensor storage, separately by device; count metadata."""
     seen_objects, seen_storage, result = set(), set(), {'cpu': 0, 'cuda': 0, 'metadata': 0}
+    keepalive = []  # prevent temporary cache-pair container IDs from being reused
     def visit(obj):
+        keepalive.append(obj)
         if id(obj) in seen_objects:
             return
         seen_objects.add(id(obj))
@@ -155,7 +164,11 @@ def storage_report(tree):
                 seen_storage.add(key)
                 result['cpu'] += base.nbytes
         elif isinstance(obj, DynamicCache):
-            visit(pairs(obj))
+            for layer in obj.layers:
+                visit(layer.keys)
+                visit(layer.values)
+            if hasattr(obj, "linear_state"):
+                visit(obj.linear_state)
         elif isinstance(obj, dict):
             result['metadata'] += __import__('sys').getsizeof(obj)
             for k, v in obj.items():
@@ -166,7 +179,11 @@ def storage_report(tree):
                 visit(value)
         else:
             result['metadata'] += __import__('sys').getsizeof(obj)
-    visit(tree)
+    try:
+        visit(tree)
+    finally:
+        keepalive.clear()
+        visit = None  # break the recursive closure cycle deterministically
     result['total'] = sum(result.values())
     return result
 
@@ -198,6 +215,7 @@ class QwenStreamAdapter:
         self.model = model.eval().requires_grad_(False)
         self.processor = processor
         self.text_model = model.model.language_model
+        self.output_head = model.lm_head
         self.embedding = model.get_input_embeddings()
         if policy is None:
             from .qwen_policy import Policy
@@ -214,6 +232,10 @@ class QwenStreamAdapter:
     def load(cls, config=None):
         config = config or StreamConfig()
         limit_cpu(config.cpu_threads)
+        kind = json.loads((Path(config.model_path) / 'config.json').read_text())['model_type']
+        if kind != 'qwen2_5_vl':
+            from .vlm_backbones import load_backbone
+            return load_backbone(cls, config, kind)
         dtype = torch.float32 if config.device == 'cpu' else torch.bfloat16
         model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
             config.model_path, dtype=dtype, attn_implementation='sdpa', local_files_only=True)
@@ -235,6 +257,7 @@ class QwenStreamAdapter:
         query = module.q_proj(hidden).view(hidden.shape[0], hidden.shape[1], -1, module.head_dim).transpose(1, 2)
         cos, sin = kwargs['position_embeddings']
         dummy = query.new_zeros(query.shape[0], module.config.num_key_value_heads, query.shape[2], query.shape[3])
+        from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import apply_multimodal_rotary_pos_emb
         query, _ = apply_multimodal_rotary_pos_emb(query, dummy, cos, sin, module.rope_scaling['mrope_section'])
         self._queries[module.layer_idx] = query[:, :, -32:].detach()
         if selecting:
@@ -426,6 +449,14 @@ class QwenStreamAdapter:
             self._workspace_peaks['prepared_vision_tensors'], prepared['cpu'] + prepared['cuda'])
         return features, positions, grid
 
+    def _question_prompt(self, prompt):
+        prefix = '<|vision_end|>\n'
+        if self.dialogue_events:
+            prefix += '<|im_end|>\n' + ''.join(
+                '<|im_start|>' + event['role'] + '\n' + event['content'] + '<|im_end|>\n'
+                for event in self.dialogue_events) + '<|im_start|>user\n'
+        return prefix + prompt + '<|im_end|>\n<|im_start|>assistant\n'
+
     @torch.inference_mode()
     def answer(self, query, query_time=None, options=None, multiple=False):
         if self.stream_id is None:
@@ -448,12 +479,7 @@ class QwenStreamAdapter:
         if options:
             prompt += '\n' + '\n'.join(f'{chr(65+i)}. {option}' for i, option in enumerate(options))
             prompt += '\nReturn ' + ('all correct option letters, comma-separated.' if multiple else 'only the correct option letter.')
-        prefix = '<|vision_end|>\n'
-        if self.dialogue_events:
-            prefix += '<|im_end|>\n' + ''.join(
-                '<|im_start|>' + event['role'] + '\n' + event['content'] + '<|im_end|>\n'
-                for event in self.dialogue_events) + '<|im_start|>user\n'
-        ids = self.processor.tokenizer(prefix + prompt + '<|im_end|>\n<|im_start|>assistant\n',
+        ids = self.processor.tokenizer(self._question_prompt(prompt),
                                        return_tensors='pt', add_special_tokens=False)['input_ids'].to(self.device)
         embeddings = self.embedding(ids)
         start = time.perf_counter()
@@ -472,13 +498,15 @@ class QwenStreamAdapter:
                 cache = self.forward(features, cache, pos).past_key_values
             position = max(position, int(pos.max()) + 1)
         positions = torch.arange(position, position + ids.shape[-1], device=self.device).view(1, 1, -1).expand(3, 1, -1)
+        if hasattr(getattr(cache, "stream_extra_tail", None), "linear_state"):
+            cache.linear_state = cache.stream_extra_tail.linear_state
         out = self.forward(embeddings, cache, positions)
         self._active_query_cache = out.past_key_values
         generated = []
         eos = self.model.generation_config.eos_token_id
         eos = {eos} if isinstance(eos, int) else set(eos or [])
         for i in range(self.config.max_new_tokens):
-            token = int(self.model.lm_head(out.last_hidden_state[:, -1]).argmax(-1))
+            token = int(self.output_head(out.last_hidden_state[:, -1]).argmax(-1))
             if token in eos:
                 break
             generated.append(token)
@@ -542,6 +570,8 @@ class QwenStreamAdapter:
                 'backbone_weight_bytes': storage_report(list(self.model.parameters())),
                 'process': process, 'cpu_affinity': sorted(os.sched_getaffinity(0)),
                 'timing_seconds': dict(self.timings), 'frames_seen': self.frames_seen,
+                'cuda_allocated': torch.cuda.memory_allocated(self.device) if self.device.type == 'cuda' else 0,
+                'cuda_reserved': torch.cuda.memory_reserved(self.device) if self.device.type == 'cuda' else 0,
                 'cuda_peak_allocated': torch.cuda.max_memory_allocated(self.device) if self.device.type == 'cuda' else 0,
                 'cuda_peak_reserved': torch.cuda.max_memory_reserved(self.device) if self.device.type == 'cuda' else 0,
                 'disk_history_bytes': 0, 'budget_violation': self.budget_violation,
@@ -553,6 +583,11 @@ class QwenStreamAdapter:
         report = self.report()
         self.stream_id = None
         self.reset()
+        import gc
+        gc.collect()
+        if self.device.type == 'cuda':
+            torch.cuda.synchronize(self.device)
+            torch.cuda.empty_cache()
         return report
 
     def dispose(self):

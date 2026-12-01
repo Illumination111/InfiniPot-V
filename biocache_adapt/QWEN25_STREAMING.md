@@ -2,6 +2,10 @@
 
 Use `biocache_adapt.QwenStreamAdapter` for the common Qwen2.5-VL backbone. Each fork contains a standalone runtime and a method-specific `qwen_policy.py`. Original upstream and legacy entry points remain available.
 
+## Selecting a local checkpoint
+
+Run `python -m biocache_adapt.qwen_stream --help` from this fork. Pass the model directory with `--model-path`. The adapter reads its configuration to select the backbone. SmolVLM2-500M, InternVL3.5-1B, Qwen3-VL-2B-Instruct and Qwen2.5-VL-3B-Instruct use Transformers 4.57.3. InternVL also uses timm and einops. For Qwen3.5-2B, use a separate environment with Transformers 5.3.0 for its hybrid attention cache.
+
 ## Environment and tests
 
 Python 3.11, PyTorch 2.7.1+cu128, Transformers 4.57.3. GPU inference uses frozen BF16 weights and native SDPA, GQA, vision encoding and MRoPE.
@@ -66,3 +70,13 @@ Calls upstream `process_kv_cache` with TAR + value norm (`tar_ratio=0.5`, `query
 ## Validation limits
 
 This is a port of upstream mechanisms to a common Qwen backbone. Temporal and positional changes are explicit above; numerical identity and quality parity with original backbones have not been established. Report the backbone and port revision with results. Real-7B GPU validation, official benchmark-driver/scoring execution and equal-byte calibration are subsequent experiment stages.
+
+## Two-threshold visual budget (2026-11-16)
+
+Set `max_visual_tokens=32768` and `target_visual_tokens=24576` together to enable
+block-style growth and compression. Budgets exclude the system prefix and query
+tokens, and are rounded down to whole temporal units. Prefill grows to the maximum
+and then invokes the upstream selector to retain the target. The legacy
+`cache_tokens` field is inactive in this mode. Query copies and workspaces are
+additional allocations. Compression count and before/after lengths are observable
+in policy state and the MemInStream prediction records.
