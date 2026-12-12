@@ -14,7 +14,10 @@ from unittest.mock import Mock, patch
 import torch
 from PIL import Image
 from transformers import AutoProcessor, Qwen2_5_VLConfig, Qwen2_5_VLForConditionalGeneration
-from .coordinate_compression import recent_query_groups, select_visual_indices, tar_scores
+from .coordinate_compression import (
+    adaptive_van_scores, pool_visual_scores, recent_query_groups, select_visual_indices, tar_scores,
+    van_cv, van_kernel_size,
+)
 from .protocol import StreamQuery
 from .qwen_stream import QwenStreamAdapter, StreamConfig, limit_cpu, pairs, parse_answer, storage_report, retrieval_cache
 
@@ -41,12 +44,15 @@ class CoordinateCompressionTests(unittest.TestCase):
         primary = StreamConfig(**json.loads(PRIMARY.read_text()))
         self.assertEqual((primary.max_visual_tokens, primary.target_visual_tokens), (4096, 3072))
         self.assertEqual((primary.tar_ratio, primary.query_ratio, primary.coordinate_aware), (.5, .125, True))
+        self.assertTrue(primary.adaptive_pooling)
         legacy = StreamConfig()
         self.assertEqual((legacy.tar_ratio, legacy.query_ratio, legacy.coordinate_aware), (.5, .25, False))
         self.assertEqual((legacy.cache_tokens, legacy.max_visual_tokens, legacy.target_visual_tokens),
                          (6000, None, None))
+        self.assertFalse(legacy.adaptive_pooling)
         for invalid in ({'tar_ratio': -0.1}, {'query_ratio': 0}, {'query_ratio': 1.1},
                         {'coordinate_aware': 'yes'}, {'max_visual_tokens': 4096},
+                        {'adaptive_pooling': True}, {'coordinate_aware': True, 'adaptive_pooling': 1},
                         {'max_visual_tokens': 64.5, 'target_visual_tokens': 48}):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 StreamConfig(**invalid)
@@ -85,6 +91,69 @@ class CoordinateCompressionTests(unittest.TestCase):
         expected = tar_scores_chunked(dense[:, :, -2:], dense[:, :, :-2])
         torch.testing.assert_close(actual[:, :3 * area], expected[0], atol=1e-7, rtol=1e-5)
         self.assertTrue(torch.equal(comparable, ~recent))
+
+    def test_van_kernel_uses_layer_cv_across_heads_and_handles_zero(self):
+        ids = torch.tensor([[0, 1], [0, 5]])
+        for a, b, expected_kernel in ((0, 0, 7), (9, 11, 7), (1, 2, 5), (1, 4, 3), (0, 4, 1)):
+            with self.subTest(norms=(a, b)):
+                v = torch.tensor([[[a, 0], [a, 0]], [[b, 0], [b, 0]]], dtype=torch.bfloat16)
+                pooled, cv, kernel = adaptive_van_scores(v, ids, (2, 3))
+                self.assertAlmostEqual(cv, abs(a - b) / (a + b) if a + b else 0., places=6)
+                self.assertEqual(kernel, expected_kernel)
+                torch.testing.assert_close(pooled, v[..., 0].float())
+        self.assertEqual([van_kernel_size(cv) for cv in (0., .25, .50, .75)], [7, 5, 3, 1])
+        self.assertAlmostEqual(van_cv(torch.tensor([0., 1e-30])).item(), 1.)
+
+    def test_masked_spatial_pooling_on_sparse_10_by_18_source_grid(self):
+        # Distinct holes per head, plus gaps and more than 22 occupied groups.
+        height, width = 10, 18
+        area = height * width
+        groups = [0, 1] + [1000 + 13 * i for i in range(23)]
+        ids = torch.tensor([
+            [t * area + cell for t in groups for cell in (0, 1, width - 1, width, area - 1)],
+            [(t + (2 if t > 1 else 0)) * area + cell
+             for t in groups for cell in (0, width, width + 1, 2 * width - 1, area - 1)],
+        ])
+        scores = torch.tensor([
+            [score + 20 * t for t in range(len(groups)) for score in (0, 6, 90, 12, 100)],
+            [score + 10 * t for t in range(len(groups)) for score in (20, 0, 13, 30, 0)],
+        ], dtype=torch.bfloat16)
+
+        def coords(token_id):
+            t, cell = divmod(token_id, area)
+            return t, cell // width, cell % width
+
+        for kernel in (1, 3, 5, 7):
+            with self.subTest(kernel=kernel):
+                expected = []
+                for head_ids, head_scores in zip(ids.tolist(), scores.tolist()):
+                    source = [coords(i) for i in head_ids]
+                    pooled = []
+                    for t, y, x in source:
+                        neighbors = [score for (nt, ny, nx), score in zip(source, head_scores)
+                                     if t == nt and max(abs(y - ny), abs(x - nx)) <= kernel // 2]
+                        pooled.append(sum(neighbors) / len(neighbors))
+                    expected.append(pooled)
+                with patch('torch.nn.functional.avg_pool2d', wraps=torch.nn.functional.avg_pool2d) as pool:
+                    actual = pool_visual_scores(scores, ids, (height, width), kernel)
+                torch.testing.assert_close(actual, torch.tensor(expected))
+                if kernel > 1:
+                    self.assertEqual(actual[0, 0].item(), 6.)  # zero counts; distant raster edge does not
+                    self.assertGreater(len(pool.call_args_list), 2)
+                    for call in pool.call_args_list:
+                        self.assertLessEqual(call.args[0].shape[1], 22)
+
+    def test_pooled_van_changes_fill_without_displacing_tar_or_recent(self):
+        ids = torch.arange(24).view(1, -1)
+        keys = torch.ones(1, 24, 1)
+        values = torch.tensor([1, 1, 8, 1, 1, 1, 5, 5, 5, 1, 1, 1] + [4] * 12).view(1, 24, 1)
+        scores, _, kernel = adaptive_van_scores(values, ids, (1, 12))
+        self.assertEqual(kernel, 3)
+        args = (keys, values, ids, 12, 2, 14, 13, 1)
+        self.assertEqual(select_visual_indices(*args).tolist(), [[0, 2, *range(12, 24)]])
+        for _ in range(2):
+            selected = select_visual_indices(*args, value_scores=scores)
+            self.assertEqual(selected.tolist(), [[0, 7, *range(12, 24)]])
 
 
 class NativeQwenTests(unittest.TestCase):
@@ -252,6 +321,10 @@ class NativeQwenTests(unittest.TestCase):
             source_kv = pairs(a.policy.cache)
             compress(*args)
             compressed_at.append(a.policy.temporal_groups)
+            for (_, value), stats in zip(source_kv, a.policy.last_van_pooling):
+                std, mean = torch.std_mean(value[:, :, prefix:].float().norm(dim=-1), correction=0)
+                self.assertAlmostEqual(stats['cv'], (std / mean).item(), places=6)
+                self.assertIn(stats['kernel_size'], (1, 3, 5, 7))
             latest = a.policy.temporal_groups * 180
             for old_ids, ids, old_kv, kv in zip(source_ids, a.policy.token_ids, source_kv, pairs(a.policy.cache)):
                 self.assertEqual(ids.shape[-1], 3060)
@@ -273,7 +346,8 @@ class NativeQwenTests(unittest.TestCase):
         self.assertEqual(report['spatial_grid_hw'], (10, 18))
         self.assertEqual(report['last'], {'before_visual_tokens': 3960, 'after_visual_tokens': 3060})
         self.assertEqual(report['last_tar_split'], {'tar_budget': 1530, 'recent_query_groups': 2})
-        self.assertFalse(report['adaptive_pooling'])
+        self.assertTrue(report['adaptive_pooling'])
+        self.assertEqual(len(report['last_van_pooling']), len(a.policy.cache.layers))
         self.assertEqual(report['effective_trigger_visual_tokens'], 3960)
         self.assertEqual(report['effective_target_visual_tokens'], 3060)
 

@@ -52,6 +52,7 @@ class StreamConfig:
     tar_ratio: float = .5
     query_ratio: float = .25
     coordinate_aware: bool = False
+    adaptive_pooling: bool = False
 
     def __post_init__(self):
         for name in ('max_pixels', 'max_new_tokens', 'cpu_threads', 'cache_tokens',
@@ -68,6 +69,10 @@ class StreamConfig:
             raise ValueError('require 0 <= tar_ratio <= 1 and 0 < query_ratio <= 1')
         if not isinstance(self.coordinate_aware, bool):
             raise ValueError('coordinate_aware must be a boolean')
+        if not isinstance(self.adaptive_pooling, bool):
+            raise ValueError('adaptive_pooling must be a boolean')
+        if self.adaptive_pooling and not self.coordinate_aware:
+            raise ValueError('adaptive_pooling requires coordinate_aware')
         if self.quant_bits not in (2, 4):
             raise ValueError('quant_bits must be 2 or 4')
         if not 0 < self.retrieval_ratio <= 1 or not 0 <= self.scatter_ratio <= 1:

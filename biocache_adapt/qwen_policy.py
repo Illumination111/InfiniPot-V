@@ -2,7 +2,7 @@
 import torch
 
 from kvcache_utils import process_kv_cache
-from .coordinate_compression import recent_query_groups, select_visual_indices
+from .coordinate_compression import adaptive_van_scores, recent_query_groups, select_visual_indices
 from .qwen_stream import cache_from, clone_cache, pairs
 
 
@@ -20,6 +20,7 @@ class Policy:
         self.temporal_groups = 0
         self.token_ids = None
         self.last_tar_split = None
+        self.last_van_pooling = None
         self.compression_events = 0
         self.last_compression = None
 
@@ -91,10 +92,16 @@ class Policy:
             area = self.tokens_per_pair
             tar_budget, query_groups = recent_query_groups(before // area, keep_pairs, area, tar_ratio, query_ratio)
             selected_layers, selected_ids = [], []
+            pooling = [] if self.config.adaptive_pooling else None
             for (k, v), ids in zip(pairs(self.cache), self.token_ids):
-                indices = select_visual_indices(k[0, :, prefix:], v[0, :, prefix:], ids,
+                visual_values = v[0, :, prefix:]
+                value_scores = None
+                if pooling is not None:
+                    value_scores, cv, kernel_size = adaptive_van_scores(visual_values, ids, self.spatial_grid)
+                    pooling.append({'cv': cv, 'kernel_size': kernel_size})
+                indices = select_visual_indices(k[0, :, prefix:], visual_values, ids,
                                                 area, self.temporal_groups, keep_pairs * area,
-                                                tar_budget, query_groups)
+                                                tar_budget, query_groups, value_scores=value_scores)
                 selected_ids.append(ids.gather(1, indices))
                 selected_layers.append(tuple(
                     torch.cat((x[:, :, :prefix], x[:, :, prefix:].gather(
@@ -103,6 +110,7 @@ class Policy:
             self.cache = cache_from(selected_layers, state_from=self.cache)
             self.token_ids = selected_ids
             self.last_tar_split = {'tar_budget': tar_budget, 'recent_query_groups': query_groups}
+            self.last_van_pooling = pooling
         else:
             self.cache, _ = process_kv_cache(self.cache, engine.model, prefix, 0,
                                              self.tokens_per_pair, keep_pairs,
@@ -121,7 +129,8 @@ class Policy:
             trigger = (max_pairs if max_pairs is not None else keep_pairs + 1) * self.tokens_per_pair
             target = keep_pairs * self.tokens_per_pair
         return {'events': self.compression_events, 'last': self.last_compression,
-                'last_tar_split': self.last_tar_split, 'adaptive_pooling': False,
+                'last_tar_split': self.last_tar_split, 'adaptive_pooling': self.config.adaptive_pooling,
+                'last_van_pooling': self.last_van_pooling,
                 'tokens_per_group': self.tokens_per_pair, 'spatial_grid_hw': self.spatial_grid,
                 'effective_trigger_visual_tokens': trigger, 'effective_target_visual_tokens': target}
 
@@ -131,4 +140,6 @@ class Policy:
         if self.config.coordinate_aware:
             state.update(spatial_grid=self.spatial_grid, temporal_groups=self.temporal_groups,
                          token_ids=self.token_ids, last_tar_split=self.last_tar_split)
+        if self.last_van_pooling is not None:
+            state['last_van_pooling'] = self.last_van_pooling
         return state
