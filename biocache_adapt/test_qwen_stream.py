@@ -6,15 +6,20 @@ No 7B weights or benchmark data are required.
 """
 import copy
 import json
+import os
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 import torch
 from PIL import Image
 from transformers import AutoProcessor, Qwen2_5_VLConfig, Qwen2_5_VLForConditionalGeneration
+from .coordinate_compression import recent_query_groups, select_visual_indices, tar_scores
+from .protocol import StreamQuery
 from .qwen_stream import QwenStreamAdapter, StreamConfig, limit_cpu, pairs, parse_answer, storage_report, retrieval_cache
 
-MODEL = '/publicdata/model/Qwen2.5-VL-7B-Instruct'
+MODEL = os.environ.get('QWEN_TEST_PROCESSOR', '/publicdata/model/Qwen2.5-VL-7B-Instruct')
+PRIMARY = Path(__file__).with_name('streamingbench_primary.json')
 
 
 def tensors(value):
@@ -29,6 +34,57 @@ def tensors(value):
     elif isinstance(value, (list, tuple)):
         for child in value:
             yield from tensors(child)
+
+
+class CoordinateCompressionTests(unittest.TestCase):
+    def test_primary_config_and_legacy_defaults(self):
+        primary = StreamConfig(**json.loads(PRIMARY.read_text()))
+        self.assertEqual((primary.max_visual_tokens, primary.target_visual_tokens), (4096, 3072))
+        self.assertEqual((primary.tar_ratio, primary.query_ratio, primary.coordinate_aware), (.5, .125, True))
+        legacy = StreamConfig()
+        self.assertEqual((legacy.tar_ratio, legacy.query_ratio, legacy.coordinate_aware), (.5, .25, False))
+        self.assertEqual((legacy.cache_tokens, legacy.max_visual_tokens, legacy.target_visual_tokens),
+                         (6000, None, None))
+        for invalid in ({'tar_ratio': -0.1}, {'query_ratio': 0}, {'query_ratio': 1.1},
+                        {'coordinate_aware': 'yes'}, {'max_visual_tokens': 4096},
+                        {'max_visual_tokens': 64.5, 'target_visual_tokens': 48}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                StreamConfig(**invalid)
+
+    def test_sparse_recent_cells_match_same_source_coordinate_per_head(self):
+        # 2x3 frame grid, with different holes in different KV heads.
+        ids = torch.tensor([[0, 1, 2, 4, 7, 10, 12, 14, 16],
+                            [0, 1, 2, 3, 10, 11, 13, 16, 17]])
+        keys = torch.tensor([[[1., 0.], [0., -1.], [1., 0.], [1., 0.], [0., 1.], [1., 0.],
+                              [1., 0.], [0., 1.], [-1., 0.]],
+                             [[1., 0.], [0., -1.], [1., 0.], [0., 1.], [1., 0.], [1., 0.],
+                              [0., 1.], [1., 0.], [1., 0.]]])
+        scores, comparable, recent = tar_scores(keys, ids, 6, 3, 2)
+        torch.testing.assert_close(scores[0, :4], torch.tensor([-1., 1., 0., 0.]))
+        self.assertEqual(comparable.tolist(), [[True] * 4 + [False] * 5,
+                                               [False, True, False, False] + [False] * 5])
+        self.assertTrue(torch.equal(recent, ids.ge(6)))
+        # VaN prefers offsets 3 then 2 then 0, but each matched TaR selection
+        # (and all five recent tokens) is protected before VaN fills the rest.
+        values = torch.tensor([[1., 0., 2., 3., 0., 0., 0., 0., 0.]]).expand(2, -1)[..., None]
+        selected = select_visual_indices(keys, values, ids, 6, 3, 8, 8, 2)
+        self.assertEqual(ids.gather(1, selected).tolist(), [[1, 2, 4, 7, 10, 12, 14, 16],
+                                                          [1, 2, 3, 10, 11, 13, 16, 17]])
+        self.assertEqual(recent_query_groups(2, 1, 6, .5, .125), (3, 0))
+        only_van = select_visual_indices(keys, values, ids, 6, 3, 2, 0, 0)
+        self.assertEqual(only_van.tolist(), [[2, 3], [2, 3]])
+
+    def test_dense_coordinate_scores_match_upstream_taR(self):
+        from kvcache_utils import tar_scores_chunked
+        generator = torch.Generator().manual_seed(7)
+        heads, groups, area, dim = 2, 5, 6, 8
+        keys = torch.randn(heads, groups * area, dim, generator=generator)
+        ids = torch.arange(groups * area).repeat(heads, 1)
+        actual, comparable, recent = tar_scores(keys, ids, area, groups, 2)
+        dense = (keys / (keys.norm(dim=-1, keepdim=True) + 1e-9)).view(1, heads, groups, area, dim)
+        expected = tar_scores_chunked(dense[:, :, -2:], dense[:, :, :-2])
+        torch.testing.assert_close(actual[:, :3 * area], expected[0], atol=1e-7, rtol=1e-5)
+        self.assertTrue(torch.equal(comparable, ~recent))
 
 
 class NativeQwenTests(unittest.TestCase):
@@ -175,6 +231,91 @@ class NativeQwenTests(unittest.TestCase):
         a.push_frames([(8.,Image.new('RGB',(112,112))),(9.,Image.new('RGB',(112,112)))])
         self.assertEqual(a.policy.compression_events,2)
         self.assertEqual(a.policy.cache.get_seq_length()-a.system_cache.get_seq_length(),48)
+
+    def test_primary_repeated_compression_on_native_10_by_18_grid(self):
+        a = self.adapter
+        for name, value in json.loads(PRIMARY.read_text()).items():
+            setattr(a.config, name, value)
+        a.config.max_pixels = 153664
+        image = Image.new('RGB', (504, 280), (30, 50, 180))
+        _, positions, grid = a._prepare_pair([(0., image), (1., image)])
+        self.assertEqual(grid.tolist(), [[1, 20, 36]])
+        self.assertEqual((positions[1, 0] - a.video_origin).tolist(),
+                         torch.arange(10).repeat_interleave(18).tolist())
+        self.assertEqual((positions[2, 0] - a.video_origin).tolist(), torch.arange(18).repeat(10).tolist())
+        prefix = a.system_cache.get_seq_length()
+        compress = a.policy._compress
+        compressed_at = []
+
+        def verify_gather(*args):
+            source_ids = a.policy.token_ids
+            source_kv = pairs(a.policy.cache)
+            compress(*args)
+            compressed_at.append(a.policy.temporal_groups)
+            latest = a.policy.temporal_groups * 180
+            for old_ids, ids, old_kv, kv in zip(source_ids, a.policy.token_ids, source_kv, pairs(a.policy.cache)):
+                self.assertEqual(ids.shape[-1], 3060)
+                self.assertTrue((ids.diff(dim=1) > 0).all())
+                self.assertEqual(ids[0, -360:].tolist(), list(range(latest - 360, latest)))
+                indices = torch.searchsorted(old_ids, ids) + prefix
+                torch.testing.assert_close(old_ids.gather(1, indices - prefix), ids)
+                for before, after in zip(old_kv, kv):
+                    torch.testing.assert_close(after[:, :, :prefix], before[:, :, :prefix])
+                    torch.testing.assert_close(after[:, :, prefix:], before.gather(
+                        2, indices[None, :, :, None].expand(1, -1, -1, before.shape[-1])))
+
+        with patch.object(a.policy, '_compress', side_effect=verify_gather):
+            for group in range(27):
+                a.push_frames([(float(2 * group), image), (float(2 * group + 1), image)])
+                self.assertLess(a.policy.cache.get_seq_length() - prefix, 4096)
+        self.assertEqual(compressed_at, [22, 27])
+        report = a.report()['compression']
+        self.assertEqual(report['spatial_grid_hw'], (10, 18))
+        self.assertEqual(report['last'], {'before_visual_tokens': 3960, 'after_visual_tokens': 3060})
+        self.assertEqual(report['last_tar_split'], {'tar_budget': 1530, 'recent_query_groups': 2})
+        self.assertFalse(report['adaptive_pooling'])
+        self.assertEqual(report['effective_trigger_visual_tokens'], 3960)
+        self.assertEqual(report['effective_target_visual_tokens'], 3060)
+
+        # Equal area alone does not make an orientation change safe.
+        features, positions, grid = a._prepare_pair([(54., image), (55., image)])
+        with self.assertRaisesRegex(ValueError, 'constant video spatial grid'):
+            a.policy.ingest(a, features, positions, grid[:, [0, 2, 1]])
+        self.assertEqual(a.policy.temporal_groups, 27)
+
+        a.push_frames([(54., image)])
+        history = [t.clone() for t in tensors(a.persistent_state())]
+        answer = a.answer('What color is visible?', query_time=55.)
+        self.assertEqual(answer, a.answer('What color is visible?', query_time=55.))
+        self.assertEqual(a.policy.temporal_groups, 27)
+        self.assertEqual(len(a.pending), 1)
+        current = list(tensors(a.persistent_state()))
+        self.assertEqual(len(history), len(current))
+        for before, after in zip(history, current):
+            self.assertTrue(torch.equal(before, after))
+
+    def test_prompt_precedence_and_legacy_fallback_at_tokenizer(self):
+        a = self.adapter
+        tokenizer = Mock(wraps=a.processor.tokenizer)
+        tokenizer.decode.return_value = 'B'
+        explicit = 'Benchmark template\nA. A compass.\nB. A map.\n'
+
+        def expect(query, prompt, **kwargs):
+            a.answer(query, **kwargs)
+            self.assertEqual(tokenizer.call_args.args[0], a._question_prompt(prompt))
+
+        with patch.object(a.processor, 'tokenizer', tokenizer):
+            expect({'question': 'Not the template', 'prompt': explicit, 'question_span': (0, 10),
+                    'options': ['A. A compass.', 'B. A map.'], 'query_time': 0.}, explicit)
+            self.assertEqual(a.last_answer['parsed']['indices'], [1])
+            expect('Describe the video.', 'Describe the video.')
+            expect(StreamQuery(0., 'Choose one.', ['A. A. A compass.', '(b) A map.']),
+                   'Choose one.\nA. A compass.\nB. A map.\nReturn only the correct option letter.')
+            expect('Choose all.', 'Choose all.\nA. A compass.\nB. A map.\n'
+                   'Return all correct option letters, comma-separated.',
+                   options=['A compass.', 'B) A map.'], multiple=True)
+            with self.assertRaisesRegex(ValueError, 'prompt must be nonempty'):
+                a.answer({'question': 'Choose one.', 'prompt': '   '})
 
     def test_chunked_tar_matches_original(self):
         from kvcache_utils import tar_scores_chunked

@@ -13,10 +13,11 @@ Python 3.11, PyTorch 2.7.1+cu128, Transformers 4.57.3. GPU inference uses frozen
 ```bash
 conda activate biocache
 pip install -r biocache_adapt/requirements-qwen.txt
-python -m biocache_adapt.test_qwen_stream
+CUDA_VISIBLE_DEVICES='' QWEN_TEST_PROCESSOR=/path/to/Qwen2.5-VL-3B-Instruct \
+  python -m biocache_adapt.test_qwen_stream
 ```
 
-Tests run a randomly initialized tiny **real Qwen2.5-VL** on CPU. They exercise the native video encoder and decoder, method-specific compression/retrieval, query rollback, causal masks after retrieval, real PTS, odd tails, stream reset, option parsing, dialogue chronology, and storage-budget failures. CPU affinity and frozen weights are checked. Real 7B GPU execution and benchmark quality/latency validation remain pending; these tests establish execution and invariants.
+Tests run a randomly initialized tiny **real Qwen2.5-VL** on CPU; only the processor/tokenizer files are loaded from the given checkpoint. They exercise repeated eviction on a native non-square 10×18 merged grid, per-layer K/V lineage, sparse per-head TaR, explicit and fallback prompts, causal masks, real PTS, odd tails, query rollback, stream reset, dialogue chronology, and storage-budget failures. CPU affinity and frozen weights are checked. Full-checkpoint benchmark quality and latency validation remain pending.
 
 ## Usage
 
@@ -33,7 +34,7 @@ report = adapter.close_stream()
 adapter.dispose()
 ```
 
-Prepare ordered `frames.jsonl` (`timestamp`, `frame_path`) and `queries.jsonl` (`query_time`, `question`; optional `query_id`, `options`, `multiple`). Frame paths are relative to the manifest. Timestamps are actual video PTS in seconds; the benchmark driver performs common 1-fps sampling. Adapters consume external frames and never seek source videos.
+Prepare ordered `frames.jsonl` (`timestamp`, `frame_path`) and `queries.jsonl` (`query_time`, `question`; optional `query_id`, `prompt`, `options`, `multiple`). A supplied `prompt` is passed as-is inside the normal chat-template boundaries; `options` still controls parsing but is not appended again. Fallback choice prompts normalize matching existing labels (`A.`, `A)`, `(A)`, etc.). Frame paths are relative to the manifest. Timestamps are actual video PTS in seconds; the benchmark driver performs common 1-fps sampling. Adapters consume external frames and never seek source videos.
 
 ```bash
 python -m biocache_adapt.qwen_stream \
@@ -65,18 +66,16 @@ Defaults track native growth; they are **not equal-total-byte budgets**. Retriev
 
 ## Method integration
 
-Calls upstream `process_kv_cache` with TAR + value norm (`tar_ratio=0.5`, `query_ratio=0.25`). The 6,000-token default cap includes the prefix; visual capacity is rounded down to complete temporal pairs. The small-budget TAR split is clamped to avoid negative top-k and empty recent queries. Constant spatial grid is required.
+`StreamConfig()` keeps the historical selector (`coordinate_aware=false`, `tar_ratio=0.5`, `query_ratio=0.25`) and 6,000-token cap including the system prefix. This legacy selector assumes full raster groups even after sparse selections; keep it for historical comparisons. The small-budget TaR split is clamped to avoid negative Top-K and empty recent queries.
 
-## Validation limits
+### StreamingBench primary Qwen2.5-VL-3B configuration
 
-This is a port of upstream mechanisms to a common Qwen backbone. Temporal and positional changes are explicit above; numerical identity and quality parity with original backbones have not been established. Report the backbone and port revision with results. Real-7B GPU validation, official benchmark-driver/scoring execution and equal-byte calibration are subsequent experiment stages.
+Pass [`streamingbench_primary.json`](streamingbench_primary.json) to `--config` or pass its contents as the `config` dictionary to `biocache_adapt.streamingbench.load`. Select the local Qwen2.5-VL-3B-Instruct checkpoint, 1 FPS externally sampled frames, 153,664 max pixels and 16 new tokens. The method preset opts in to coordinate-aware TaR with `tar_ratio=0.5`, `query_ratio=0.125`, `max_visual_tokens=4096` (trigger), and `target_visual_tokens=3072` (retained).
 
-## Two-threshold visual budget (2026-11-16)
+Thresholds exclude the system prefix and private query/tail tokens. Both are rounded down to whole temporal units; at 180 tokens per unit, the cache grows to 22 units' worth (3,960 tokens) then retains 17 units' worth (3,060 tokens), not necessarily 17 intact frames. The first pair's actual merged grid determines the effective thresholds and validates that they fit distinct groups. `cache_tokens` is inactive when both thresholds are present. `report()["compression"]` shows the effective trigger/target, most recent actual before/after counts, event count, grid, and the coordinate-aware TaR split.
 
-Set `max_visual_tokens=32768` and `target_visual_tokens=24576` together to enable
-block-style growth and compression. Budgets exclude the system prefix and query
-tokens, and are rounded down to whole temporal units. Prefill grows to the maximum
-and then invokes the upstream selector to retain the target. The legacy
-`cache_tokens` field is inactive in this mode. Query copies and workspaces are
-additional allocations. Compression count and before/after lengths are observable
-in policy state and the MemInStream prediction records.
+Coordinate-aware mode is for native Qwen2.5-VL with a constant post-merge `H×W` grid. Each retained token carries its original temporal group ordinal and raster cell, independently per layer and KV head; the same gather selects the key, value and ID. Recent-query length is floored from current visual tokens divided by grid area, times `query_ratio`, with at least one group when TaR can afford it, capped by the whole-group TaR quota and the current group count minus one. For each matching cell, TaR ranks older tokens by negative mean cosine similarity to the resident tokens in those recent source groups. Resident recent tokens are protected; missing cells are not imputed. An older token with no matching recent cell, and any unused TaR capacity, are handled by the Value-norm selection. If the TaR allocation cannot cover one full group, the selector uses only Value norm.
+
+### Validation limits
+
+The primary preset intentionally uses **unpooled VaN**: paper-style layer-adaptive pooling and read-time position reindexing are not implemented. Both scoring and attention use cached keys already rotated at source MRoPE positions. The 4,096/3,072 interpretation and 1 FPS protocol are explicit 3B adaptation choices, not a reproduction of the paper's 7B StreamingBench table. Query copies and workspaces are additional allocations beyond the visual cache. Report the backbone, port revision, effective budgets and actual sampling when comparing results.
